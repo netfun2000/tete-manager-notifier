@@ -11,12 +11,43 @@ import (
 )
 
 const (
-	ProtocolVersion      = 1
-	maxPowerIntegrateGap = 30 * time.Second
-	trendSampleInterval  = 2 * time.Second
-	maxRawTrendSamples   = 4096
-	maxExportTrendPoints = 72
+	ProtocolVersion          = 1
+	maxPowerIntegrateGap     = 30 * time.Second
+	maxTripPowerIntegrateGap = 10 * time.Second
+	trendSampleInterval      = 2 * time.Second
+	maxRawTrendSamples       = 4096
+	maxExportTrendPoints     = 72
 )
+
+// accumulatePowerSegment 使用梯形积分累加单段功率，跨零点按线性比例拆分输出与回收电量
+func accumulatePowerSegment(prevKW, nextKW float64, dt time.Duration, maxGap time.Duration) (usedKWh, recoveredKWh float64) {
+	if dt <= 0 {
+		return 0, 0
+	}
+	if maxGap > 0 && dt > maxGap {
+		dt = maxGap
+	}
+	hours := dt.Seconds() / 3600.0
+	if prevKW >= 0 && nextKW >= 0 {
+		return ((prevKW + nextKW) / 2.0) * hours, 0
+	}
+	if prevKW <= 0 && nextKW <= 0 {
+		return 0, (-(prevKW + nextKW) / 2.0) * hours
+	}
+	posKW := prevKW
+	negKW := -nextKW
+	if prevKW < 0 {
+		posKW = nextKW
+		negKW = -prevKW
+	}
+	span := posKW + negKW
+	if span <= 0 {
+		return 0, 0
+	}
+	usedKWh = (posKW / 2.0) * (posKW / span) * hours
+	recoveredKWh = (negKW / 2.0) * (negKW / span) * hours
+	return usedKWh, recoveredKWh
+}
 
 // AnchorProvider 抽象数据库查询，方便单元测试与解耦
 type AnchorProvider interface {
@@ -362,19 +393,17 @@ func (a *Aggregator) SyncLastCompletedDriveIfEmpty() {
 	for i, r := range rows {
 		samples = append(samples, tripSample{speedKMH: r.SpeedKMH, powerKW: r.PowerKW})
 		if i > 0 && !r.Date.IsZero() && !rows[i-1].Date.IsZero() {
-			dt := r.Date.Sub(rows[i-1].Date)
-			if dt > 0 {
-				if dt > maxPowerIntegrateGap {
-					dt = maxPowerIntegrateGap
-				}
-				hours := dt.Seconds() / 3600.0
-				kw := rows[i-1].PowerKW
-				if kw > 0 {
-					usedKWh += kw * hours
-				} else if kw < 0 {
-					recoveredKWh += (-kw) * hours
-				}
+			prevKW := rows[i-1].PowerKW
+			nextKW := r.PowerKW
+			if rows[i-1].SpeedKMH <= 0.5 && prevKW < 0 {
+				prevKW = 0
 			}
+			if r.SpeedKMH <= 0.5 && nextKW < 0 {
+				nextKW = 0
+			}
+			u, rec := accumulatePowerSegment(prevKW, nextKW, r.Date.Sub(rows[i-1].Date), maxTripPowerIntegrateGap)
+			usedKWh += u
+			recoveredKWh += rec
 		}
 	}
 	compactTripSamples(&samples)
@@ -534,12 +563,20 @@ func (a *Aggregator) SyncActiveDriveFromDB() {
 			a.trip.startOdometerKM = cloneFloatPtr(anchor.StartOdometerKM)
 		}
 		if anchor.StartSOC != nil {
-			a.trip.startBatteryPct = cloneFloatPtr(anchor.StartSOC)
+			// 若本地已有更低（预热后更新）的发车电量，不再被库里偏高（预热前缓存）的旧值回滚覆盖
+			if a.trip.startBatteryPct == nil || isNewDrive || *anchor.StartSOC <= *a.trip.startBatteryPct+1.0 {
+				a.trip.startBatteryPct = cloneFloatPtr(anchor.StartSOC)
+			}
 		}
-		if anchor.StartIdealKM != nil {
-			a.trip.startRangeKM = cloneFloatPtr(anchor.StartIdealKM)
-		} else if anchor.StartRatedKM != nil {
-			a.trip.startRangeKM = cloneFloatPtr(anchor.StartRatedKM)
+		anchorRange := anchor.StartIdealKM
+		if anchorRange == nil {
+			anchorRange = anchor.StartRatedKM
+		}
+		if anchorRange != nil {
+			// 允许库里更低的真实首点校准内存中偏高的残留 MQTT 值，但阻止预热前旧位置覆盖预热后更低的实车发车起点
+			if a.trip.startRangeKM == nil || isNewDrive || *anchorRange <= *a.trip.startRangeKM+0.5 {
+				a.trip.startRangeKM = cloneFloatPtr(anchorRange)
+			}
 		}
 		if anchor.MaxSpeedKMH != nil && *anchor.MaxSpeedKMH > a.trip.maxSpeedKMH {
 			a.trip.maxSpeedKMH = *anchor.MaxSpeedKMH
@@ -560,19 +597,17 @@ func (a *Aggregator) SyncActiveDriveFromDB() {
 					powerKW:  r.PowerKW,
 				})
 				if i > 0 && !r.Date.IsZero() && !rows[i-1].Date.IsZero() {
-					dt := r.Date.Sub(rows[i-1].Date)
-					if dt > 0 {
-						if dt > maxPowerIntegrateGap {
-							dt = maxPowerIntegrateGap
-						}
-						hours := dt.Seconds() / 3600.0
-						kw := rows[i-1].PowerKW
-						if kw > 0 {
-							usedKWh += kw * hours
-						} else if kw < 0 {
-							recoveredKWh += (-kw) * hours
-						}
+					prevKW := rows[i-1].PowerKW
+					nextKW := r.PowerKW
+					if rows[i-1].SpeedKMH <= 0.5 && prevKW < 0 {
+						prevKW = 0
 					}
+					if r.SpeedKMH <= 0.5 && nextKW < 0 {
+						nextKW = 0
+					}
+					u, rec := accumulatePowerSegment(prevKW, nextKW, r.Date.Sub(rows[i-1].Date), maxTripPowerIntegrateGap)
+					usedKWh += u
+					recoveredKWh += rec
 				}
 			}
 			compactTripSamples(&samples)
@@ -672,18 +707,32 @@ func (a *Aggregator) HandleMQTTMessage(topic, payload string) {
 				if v != nil && *v > 0 && *v > a.trip.maxSpeedKMH {
 					a.trip.maxSpeedKMH = *v
 				}
+				// 车辆已停稳时不可能继续动能回收，立即将残留负功率按梯形收敛到 0 防止红灯虚高回收
+				if v != nil && *v <= 0.5 && a.trip.lastPowerKW != nil && *a.trip.lastPowerKW < 0 {
+					a.integratePowerToLocked(now, 0)
+					zero := 0.0
+					a.trip.lastPowerKW = &zero
+					a.trip.lastPowerAt = now
+				}
 				a.recordTripSampleLocked(now)
 			}
 		}
 
 	case "power":
 		if v, ok := parseOptionalFloat(payload); ok {
+			nextKW := 0.0
+			if v != nil {
+				nextKW = *v
+			}
 			if a.trip.active {
-				a.integratePowerLocked(now)
+				if a.realtime.SpeedKMH != nil && *a.realtime.SpeedKMH <= 0.5 && nextKW < 0 {
+					nextKW = 0
+				}
+				a.integratePowerToLocked(now, nextKW)
 			}
 			a.realtime.PowerKW = v
 			if a.trip.active {
-				a.trip.lastPowerKW = cloneFloatPtr(v)
+				a.trip.lastPowerKW = cloneFloatPtr(&nextKW)
 				a.trip.lastPowerAt = now
 				a.recordTripSampleLocked(now)
 			}
@@ -1119,20 +1168,16 @@ func (a *Aggregator) integratePowerLocked(now time.Time) {
 	if !a.trip.active || a.trip.lastPowerKW == nil || a.trip.lastPowerAt.IsZero() {
 		return
 	}
-	dt := now.Sub(a.trip.lastPowerAt)
-	if dt <= 0 {
+	a.integratePowerToLocked(now, *a.trip.lastPowerKW)
+}
+
+func (a *Aggregator) integratePowerToLocked(now time.Time, nextKW float64) {
+	if !a.trip.active || a.trip.lastPowerKW == nil || a.trip.lastPowerAt.IsZero() {
 		return
 	}
-	if dt > maxPowerIntegrateGap {
-		dt = maxPowerIntegrateGap
-	}
-	hours := dt.Seconds() / 3600.0
-	kw := *a.trip.lastPowerKW
-	if kw > 0 {
-		a.trip.usedKWh += kw * hours
-	} else if kw < 0 {
-		a.trip.recoveredKWh += (-kw) * hours
-	}
+	u, rec := accumulatePowerSegment(*a.trip.lastPowerKW, nextKW, now.Sub(a.trip.lastPowerAt), maxTripPowerIntegrateGap)
+	a.trip.usedKWh += u
+	a.trip.recoveredKWh += rec
 	a.trip.lastPowerAt = now
 }
 
@@ -1175,23 +1220,17 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 	usedKWh := a.trip.usedKWh
 	recoveredKWh := a.trip.recoveredKWh
 	if a.trip.active && a.trip.lastPowerKW != nil && !a.trip.lastPowerAt.IsZero() {
-		dt := now.Sub(a.trip.lastPowerAt)
-		if dt > 0 {
-			if dt > maxPowerIntegrateGap {
-				dt = maxPowerIntegrateGap
-			}
-			hours := dt.Seconds() / 3600.0
-			kw := *a.trip.lastPowerKW
-			if kw > 0 {
-				usedKWh += kw * hours
-			} else if kw < 0 {
-				recoveredKWh += (-kw) * hours
-			}
+		kw := *a.trip.lastPowerKW
+		if a.realtime.SpeedKMH != nil && *a.realtime.SpeedKMH <= 0.5 && kw < 0 {
+			kw = 0
 		}
+		u, rec := accumulatePowerSegment(kw, kw, now.Sub(a.trip.lastPowerAt), maxTripPowerIntegrateGap)
+		usedKWh += u
+		recoveredKWh += rec
 	}
-	netKWh := usedKWh - recoveredKWh
-	if netKWh < 0 {
-		netKWh = 0
+	powerNetKWh := usedKWh - recoveredKWh
+	if powerNetKWh < 0 {
+		powerNetKWh = 0
 	}
 
 	td := TripData{
@@ -1207,7 +1246,7 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 		MaxSpeedKMH:       roundTo(a.trip.maxSpeedKMH, 1),
 		UsedKWh:           roundTo(usedKWh, 3),
 		RecoveredKWh:      roundTo(recoveredKWh, 3),
-		NetKWh:            roundTo(netKWh, 3),
+		NetKWh:            roundTo(powerNetKWh, 3),
 	}
 	if !a.trip.endedAt.IsZero() {
 		td.EndedAtMs = a.trip.endedAt.UnixMilli()
@@ -1228,21 +1267,25 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 		endRange = a.trip.endRangeKM
 	}
 	td.EndRangeKM = cloneFloatPtr(endRange)
+	liveRange := a.currentRangeLocked()
+	if liveRange == nil {
+		liveRange = endRange
+	}
+
 	var consumedRange float64
-	hasConsumedRange := false
+	hasRangeDrop := false
+	minRangeDist := 1.0
+	if !a.trip.active {
+		minRangeDist = 0.2
+	}
 	if a.trip.startRangeKM != nil && endRange != nil {
 		delta := roundTo(*endRange-*a.trip.startRangeKM, 1)
 		td.RangeDeltaKM = &delta
 		consumedRange = *a.trip.startRangeKM - *endRange
-		if consumedRange >= 0.2 && distanceKM >= 0.2 {
-			hasConsumedRange = true
+		if consumedRange >= 0.2 && distanceKM >= minRangeDist {
+			hasRangeDrop = true
 			eff := roundTo((distanceKM/consumedRange)*100.0, 1)
 			td.RangeEfficiencyPct = &eff
-			// 预估可达里程优先使用当前实车剩余续航（若无则使用该次行程结束续航）
-			liveRange := a.currentRangeLocked()
-			if liveRange == nil {
-				liveRange = endRange
-			}
 			if liveRange != nil && *liveRange > 0 && eff > 0 {
 				reachable := roundTo(*liveRange*(eff/100.0), 1)
 				td.ActualReachableKM = &reachable
@@ -1254,23 +1297,30 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 		rate := roundTo((recoveredKWh/usedKWh)*100.0, 1)
 		td.RecoveryRatePct = &rate
 	}
-	// 平均能耗优先按真实表显掉电折算（表显掉电里程 * 额定能耗 / 实际里程），涵盖空调与热管理功耗，
-	// 并与真实续航达成率严格对应；缺少车型基准能耗或刚起步未形成有效掉电时回退功率积分。
-	realConsumedKWh := 0.0
-	if hasConsumedRange && a.ratedConsumptionWhKM != nil && *a.ratedConsumptionWhKM > 50 {
-		realConsumedKWh = (consumedRange * (*a.ratedConsumptionWhKM)) / 1000.0
+	// 纯表显口径：行驶 >= 1.0 km（已结束 >= 0.2 km）且表显有效掉电 >= 0.2 km 时，
+	// 平均能耗、净耗电、估算电费均按真实表显掉电折算，与续航达成率严格闭环；
+	// 起步前 1 km 或无车型基准能耗时平滑回退梯形功率积分，防止短程剧烈抖动。
+	effectiveNetKWh := powerNetKWh
+	if hasRangeDrop && a.ratedConsumptionWhKM != nil && *a.ratedConsumptionWhKM > 50 {
+		realConsumedKWh := (consumedRange * (*a.ratedConsumptionWhKM)) / 1000.0
+		effectiveNetKWh = realConsumedKWh
+		td.NetKWh = roundTo(realConsumedKWh, 3)
 		whPerKM := roundTo((consumedRange*(*a.ratedConsumptionWhKM))/distanceKM, 1)
 		td.AvgConsumptionWhKM = &whPerKM
-	} else if distanceKM >= 0.1 && netKWh > 0 {
-		whPerKM := roundTo((netKWh*1000.0)/distanceKM, 1)
+	} else if distanceKM >= 0.1 && powerNetKWh > 0 {
+		whPerKM := roundTo((powerNetKWh*1000.0)/distanceKM, 1)
 		td.AvgConsumptionWhKM = &whPerKM
+		if td.RangeEfficiencyPct == nil && a.ratedConsumptionWhKM != nil && *a.ratedConsumptionWhKM > 50 && whPerKM > 10 {
+			eff := roundTo((*a.ratedConsumptionWhKM/whPerKM)*100.0, 1)
+			td.RangeEfficiencyPct = &eff
+			if liveRange != nil && *liveRange > 0 && eff > 0 {
+				reachable := roundTo(*liveRange*(eff/100.0), 1)
+				td.ActualReachableKM = &reachable
+			}
+		}
 	}
-	costKWh := netKWh
-	if realConsumedKWh > 0 {
-		costKWh = realConsumedKWh
-	}
-	if unitPrice != nil && *unitPrice > 0 && costKWh > 0 {
-		cost := roundTo(costKWh*(*unitPrice), 2)
+	if unitPrice != nil && *unitPrice > 0 && effectiveNetKWh > 0 {
+		cost := roundTo(effectiveNetKWh*(*unitPrice), 2)
 		td.EstimatedCost = &cost
 	}
 	if len(a.trip.samples) > 0 {

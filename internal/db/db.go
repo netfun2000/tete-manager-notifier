@@ -160,10 +160,10 @@ func GetActiveDriveAnchor(carID int) (*ActiveDriveAnchor, error) {
 	err := DB.Table("drives d").
 		Select(`d.id,
 				d.start_date,
-				COALESCE(d.start_km, start_pos.odometer, first_pos.odometer) AS start_km,
-				COALESCE(d.start_ideal_range_km, start_pos.ideal_battery_range_km, first_pos.ideal_battery_range_km) AS start_ideal_range_km,
-				COALESCE(d.start_rated_range_km, start_pos.rated_battery_range_km, first_pos.rated_battery_range_km) AS start_rated_range_km,
-				COALESCE(start_pos.usable_battery_level, start_pos.battery_level, first_pos.usable_battery_level, first_pos.battery_level) AS start_soc,
+				COALESCE(first_pos.odometer, d.start_km, start_pos.odometer) AS start_km,
+				COALESCE(first_pos.ideal_battery_range_km, d.start_ideal_range_km, start_pos.ideal_battery_range_km) AS start_ideal_range_km,
+				COALESCE(first_pos.rated_battery_range_km, d.start_rated_range_km, start_pos.rated_battery_range_km) AS start_rated_range_km,
+				COALESCE(first_pos.usable_battery_level, first_pos.battery_level, start_pos.usable_battery_level, start_pos.battery_level) AS start_soc,
 				(SELECT MAX(p.speed) FROM positions p WHERE p.drive_id = d.id) AS max_speed`).
 		Joins("LEFT JOIN positions start_pos ON d.start_position_id = start_pos.id").
 		Joins(`LEFT JOIN LATERAL (

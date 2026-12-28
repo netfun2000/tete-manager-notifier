@@ -325,7 +325,7 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
     "max_speed_kmh": 89,
     "used_kwh": 2.18,
     "recovered_kwh": 0.41,
-    "net_kwh": 1.77,
+    "net_kwh": 1.695,
     "recovery_rate_pct": 18.8,
     "avg_consumption_wh_km": 134.1,
     "estimated_cost": 1.22,
@@ -469,13 +469,13 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 | `range_delta_km` | number | km | 省略 | 续航变化（`end - start`，通常为负数，保留 1 位小数） |
 | `avg_speed_kmh` | number | km/h | 必填 | 平均车速（`distance_km / (duration_sec / 3600)`，保留 1 位小数） |
 | `max_speed_kmh` | number | km/h | 必填 | 本段行程最高车速（保留 1 位小数） |
-| `used_kwh` | number | kWh | 必填 | 累计驱动耗电量（正功率按时间积分，保留 3 位小数） |
-| `recovered_kwh` | number | kWh | 必填 | 累计动能回收电量（负功率按时间积分，保留 3 位小数） |
-| `net_kwh` | number | kWh | 必填 | 净耗电量（`max(0, used_kwh - recovered_kwh)`，保留 3 位小数） |
+| `used_kwh` | number | kWh | 必填 | 累计驱动耗电量（正功率梯形时间积分，单段上限 `10s`，保留 3 位小数） |
+| `recovered_kwh` | number | kWh | 必填 | 累计动能回收电量（负功率梯形时间积分，单段上限 `10s` 且车速归零时截断负功率，保留 3 位小数） |
+| `net_kwh` | number | kWh | 必填 | 净耗电量（纯表显口径：`distance_km >= 1.0` 且有效掉电 `>= 0.2 km` 时按 `consumed_range * rated_consumption_wh_km / 1000` 折算，与平均能耗/电费闭环；起步前或无基准能耗时回退 `max(0, used_kwh - recovered_kwh)`，保留 3 位小数） |
 | `recovery_rate_pct` | number | % | 省略 | 回收率（`used_kwh > 0.001` 时输出：`recovered_kwh / used_kwh * 100`，保留 1 位小数） |
-| `avg_consumption_wh_km` | number | Wh/km | 省略 | 平均能耗（优先按真实表显掉电折算：`consumed_range * rated_consumption_wh_km / distance_km`，涵括空调与热管理并与 `range_efficiency_pct` 严格对应；无基准能耗或刚起步时回退 `net_kwh * 1000 / distance_km`，保留 1 位小数） |
-| `estimated_cost` | number | 元 | 省略 | 估算电费（`unit_price > 0` 时优先按表显掉电折算电量计算，回退 `net_kwh * unit_price`，保留 2 位小数） |
-| `range_efficiency_pct` | number | % | 省略 | 续航达成率（消耗表显续航 `>= 0.2 km` 且 `distance_km >= 0.2 km` 时输出：`distance_km / consumed_range * 100`，保留 1 位小数） |
+| `avg_consumption_wh_km` | number | Wh/km | 省略 | 平均能耗（纯表显口径：`distance_km >= 1.0` 且有效掉电 `>= 0.2 km` 时按 `consumed_range * rated_consumption_wh_km / distance_km` 折算，涵括空调与热管理并与 `range_efficiency_pct` 严格对应；起步前 1 km 或无基准能耗时平滑回退功率积分，保留 1 位小数） |
+| `estimated_cost` | number | 元 | 省略 | 估算电费（`unit_price > 0` 时按 `net_kwh * unit_price` 计算，保留 2 位小数） |
+| `range_efficiency_pct` | number | % | 省略 | 续航达成率（行驶中 `distance_km >= 1.0 km`、已结束 `>= 0.2 km` 且表显掉电 `>= 0.2 km` 时按 `distance_km / consumed_range * 100` 计算；起步前 1 km 平滑回退 `rated_consumption_wh_km / avg_consumption_wh_km * 100`，保留 1 位小数） |
 | `actual_reachable_km` | number | km | 省略 | 预估实际可达里程（`当前剩余续航 * range_efficiency_pct / 100`，保留 1 位小数） |
 | `speed_series` | number[] | km/h | 省略 | 速度趋势曲线（最多 72 个采样点，与 `power_series` 一一对应） |
 | `power_series` | number[] | kW | 省略 | 功率趋势曲线（最多 72 个采样点，降采样时每段取绝对值峰值以保留加速/回收尖峰） |
@@ -522,9 +522,9 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 
 ### 核心计算与数据对齐说明
 
-- **功率积分防跳变**：单次功率采样时间间隔上限为 `30s`，避免断流或重连期间长时间按旧功率误积分。
-- **行程起点锚点校准**：进入行驶状态后会在 `1.5s` 和 `4s` 两次异步对齐 Teslamate 数据库中的活跃 `drives` 与首条 `positions` 锚点，避免 MQTT 首包滞后导致续航达成率或起始电量失真；若中途挂入 `P` 档结束行程后重新切入 `D` 档，会自动按新行程重新统计。
-- **平均能耗与续航达成率统一口径**：`avg_consumption_wh_km` 与 `trip.estimated_cost` 优先按真实表显掉电折算（`consumed_range * rated_consumption_wh_km / distance_km`），涵盖空调与热管理功耗并与 `range_efficiency_pct` 严格对应；无车型基准能耗或刚起步（`< 0.2 km`）时回退功率积分；`used_kwh` / `recovered_kwh` / `recovery_rate_pct` 保持功率积分以区分驱动输出与动能回收。
+- **功率梯形积分与防虚高回收**：行驶功率采用梯形积分（跨零点按线性比例拆分输出与回收），单段积分间隔上限收紧至 `10s`，并在车速归零（`<= 0.5 km/h`）时立即收敛截断残留负功率，避免等红灯期间延迟消息虚增动能回收；充电功率积分上限为 `30s`。
+- **行程起点锚点校准与防预热污染**：进入行驶状态后会在 `1.5s` 和 `4s` 异步对齐 Teslamate 数据库中的活跃 `drives` 与该行程首条真实驾驶点 `first_pos`（优先于可能滞留预热前状态的 `start_position_id`），且不会用偏高的预热前旧续航回滚覆盖发车后已收到的更低实时起点；中途挂入 `P` 档结束行程后重新切入 `D` 档会自动开启新行程。
+- **纯表显口径与起步平滑**：行驶满 `1.0 km`（或已结束 `>= 0.2 km`）且表显掉电 `>= 0.2 km` 时，`range_efficiency_pct`、`avg_consumption_wh_km`、`net_kwh` 与 `trip.estimated_cost` 统一按真实表显掉电折算，四个指标严格闭环；起步前 `1.0 km` 或缺少车型基准能耗时平滑回退梯形功率积分；`used_kwh` / `recovered_kwh` / `recovery_rate_pct` 保持梯形功率积分以区分驱动输出与动能回收。
 - **直流快充识别与剩余时间估算**：结合 `fast_charger_present`、`fast_charger_type`、`charger_phases` 及电压/电流特征识别快充；直流快充提供 `battery_power_kw` 与 `charge_efficiency_pct`，`est_time_to_full_min` 结合有效电池容量估算与分段降功率曲线积分计算。
 - **电价来源优先级**：行程电价优先使用 `TELEMETRY_UNIT_PRICE`（`> 0`），否则自动取最近一次有效充电平均单价；充电单价 `charge_unit_price` 按「当前地理围栏单价 → `TELEMETRY_UNIT_PRICE` → 最近同类型（快/慢充）有效单价 → 最近任意充电单价」顺序匹配，并在每次充电结束后自动刷新。
 - **趋势降采样**：原始采样每 `2s` 记录一次（内存上限 4096 点并自动压缩），对外导出最多 `72` 点；速度取区间均值，功率取绝对值峰值以完整保留急加速与强动能回收尖峰。

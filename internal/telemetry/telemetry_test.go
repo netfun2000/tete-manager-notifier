@@ -87,9 +87,10 @@ func TestAggregatorTripLifecycleAndEnergyIntegration(t *testing.T) {
 	agg.HandleMQTTMessage("teslamate/cars/1/power", "36") // 36 kW
 	agg.HandleMQTTMessage("teslamate/cars/1/speed", "72")
 
-	// 10 秒后：36kW * 10/3600 = 0.100 kWh
+	// 10 秒恒定 36 kW：36kW * 10/3600 = 0.100 kWh
 	now = now.Add(10 * time.Second)
-	agg.HandleMQTTMessage("teslamate/cars/1/power", "-18") // 开始回收 -18 kW
+	agg.HandleMQTTMessage("teslamate/cars/1/power", "36")
+	agg.HandleMQTTMessage("teslamate/cars/1/power", "-18") // 瞬时切到回收 -18 kW
 	agg.HandleMQTTMessage("teslamate/cars/1/speed", "90")
 	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "10002.0")
 
@@ -98,8 +99,9 @@ func TestAggregatorTripLifecycleAndEnergyIntegration(t *testing.T) {
 		t.Fatalf("expected instant_consumption_wh_km -200.0, got %v", midSnap.Realtime.InstantConsumptionWhKM)
 	}
 
-	// 再过 10 秒：回收 18kW * 10/3600 = 0.050 kWh，净耗电 0.050 kWh
+	// 再过 10 秒恒定 -18 kW：回收 18kW * 10/3600 = 0.050 kWh，净耗电 0.050 kWh
 	now = now.Add(10 * time.Second)
+	agg.HandleMQTTMessage("teslamate/cars/1/power", "-18")
 	agg.HandleMQTTMessage("teslamate/cars/1/power", "0")
 	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "10005.0")
 	agg.HandleMQTTMessage("teslamate/cars/1/battery_level", "79")
@@ -568,8 +570,68 @@ func TestAggregatorAvgConsumptionMatchesRealRangeDrop(t *testing.T) {
 	if snap.Trip.AvgConsumptionWhKM == nil || *snap.Trip.AvgConsumptionWhKM != 148.0 {
 		t.Fatalf("expected avg_consumption_wh_km=148.0, got %v", snap.Trip.AvgConsumptionWhKM)
 	}
+	// 净耗电同步按真实掉电折算 11.0 * 0.1345 = 1.4795 -> 1.48 kWh
+	if snap.Trip.NetKWh != 1.48 {
+		t.Fatalf("expected net_kwh=1.48, got %v", snap.Trip.NetKWh)
+	}
 	// 费用按真实掉电 11.0 * 0.1345 = 1.4795 kWh * 0.55 = 0.81 元
 	if snap.Trip.EstimatedCost == nil || *snap.Trip.EstimatedCost != 0.81 {
 		t.Fatalf("expected estimated_cost=0.81, got %v", snap.Trip.EstimatedCost)
+	}
+}
+
+func TestAggregatorTrapezoidalPowerAndZeroSpeedClamp(t *testing.T) {
+	now := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	agg := NewAggregator(1, 0.55, nil)
+	agg.nowFn = func() time.Time { return now }
+
+	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "10000.0")
+	agg.HandleMQTTMessage("teslamate/cars/1/shift_state", "D")
+	agg.HandleMQTTMessage("teslamate/cars/1/state", "driving")
+	agg.HandleMQTTMessage("teslamate/cars/1/speed", "50")
+	agg.HandleMQTTMessage("teslamate/cars/1/power", "-36") // 急减速 -36 kW
+
+	// 4 秒后车速归零（红灯停稳），梯形积分 (-36 -> 0) 仅回收 18 * 4/3600 = 0.02 kWh
+	now = now.Add(4 * time.Second)
+	agg.HandleMQTTMessage("teslamate/cars/1/speed", "0")
+
+	// 再停红灯 25 秒期间未推新 power，不应继续累加任何回收电量
+	now = now.Add(25 * time.Second)
+	snap := agg.Snapshot()
+	if snap.Trip.RecoveredKWh != 0.02 {
+		t.Fatalf("expected recovered_kwh=0.02 after zero-speed clamp, got %v", snap.Trip.RecoveredKWh)
+	}
+}
+
+func TestAggregatorPreheatAnchorProtection(t *testing.T) {
+	now := time.Date(2026, 12, 28, 9, 15, 0, 0, time.UTC)
+	// 模拟数据库 drives.start_position_id 残留预热前的 174.84 km / 39%
+	provider := &stubAnchorProvider{
+		anchor: &db.ActiveDriveAnchor{
+			DriveID:         2051,
+			StartDate:       now,
+			StartOdometerKM: floatPtr(72233.31),
+			StartIdealKM:    floatPtr(174.84),
+			StartSOC:        floatPtr(39),
+		},
+	}
+	agg := NewAggregator(1, 0.55, provider)
+	agg.nowFn = func() time.Time { return now }
+
+	// 预热后发车瞬间 MQTT 已收到更低且更新的实车续航 163.50 km / 37%
+	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "72233.31")
+	agg.HandleMQTTMessage("teslamate/cars/1/ideal_battery_range_km", "163.50")
+	agg.HandleMQTTMessage("teslamate/cars/1/usable_battery_level", "37")
+	agg.HandleMQTTMessage("teslamate/cars/1/shift_state", "D")
+	agg.HandleMQTTMessage("teslamate/cars/1/state", "driving")
+
+	// 1.5s 后 DB 校准不应把更低的 163.50 / 37 回滚成预热前的 174.84 / 39
+	agg.SyncActiveDriveFromDB()
+	snap := agg.Snapshot()
+	if snap.Trip.StartRangeKM == nil || *snap.Trip.StartRangeKM != 163.50 {
+		t.Fatalf("expected start_range_km preserved at 163.50, got %v", snap.Trip.StartRangeKM)
+	}
+	if snap.Trip.StartBatteryLevel == nil || *snap.Trip.StartBatteryLevel != 37 {
+		t.Fatalf("expected start_battery_level preserved at 37, got %v", snap.Trip.StartBatteryLevel)
 	}
 }
