@@ -1293,10 +1293,6 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 		}
 	}
 
-	if usedKWh > 0.001 {
-		rate := roundTo((recoveredKWh/usedKWh)*100.0, 1)
-		td.RecoveryRatePct = &rate
-	}
 	// 纯表显口径：行驶 >= 1.0 km（已结束 >= 0.2 km）且表显有效掉电 >= 0.2 km 时，
 	// 平均能耗、净耗电、估算电费均按真实表显掉电折算，与续航达成率严格闭环；
 	// 起步前 1 km 或无车型基准能耗时平滑回退梯形功率积分，防止短程剧烈抖动。
@@ -1318,6 +1314,12 @@ func (a *Aggregator) buildTripSnapshotLocked(now time.Time, unitPrice *float64) 
 				td.ActualReachableKM = &reachable
 			}
 		}
+	}
+	// 回收率分母取 max(used_kwh, effective_net_kwh + recovered_kwh)，修正 MQTT 低频采样漏计正耗电导致的回收率虚高
+	grossUsedKWh := math.Max(usedKWh, effectiveNetKWh+recoveredKWh)
+	if grossUsedKWh > 0.001 && (usedKWh > 0.001 || recoveredKWh > 0.001) {
+		rate := roundTo((recoveredKWh/grossUsedKWh)*100.0, 1)
+		td.RecoveryRatePct = &rate
 	}
 	if unitPrice != nil && *unitPrice > 0 && effectiveNetKWh > 0 {
 		cost := roundTo(effectiveNetKWh*(*unitPrice), 2)

@@ -472,7 +472,7 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 | `used_kwh` | number | kWh | 必填 | 累计驱动耗电量（正功率梯形时间积分，单段上限 `10s`，保留 3 位小数） |
 | `recovered_kwh` | number | kWh | 必填 | 累计动能回收电量（负功率梯形时间积分，单段上限 `10s` 且车速归零时截断负功率，保留 3 位小数） |
 | `net_kwh` | number | kWh | 必填 | 净耗电量（纯表显口径：`distance_km >= 1.0` 且有效掉电 `>= 0.2 km` 时按 `consumed_range * rated_consumption_wh_km / 1000` 折算，与平均能耗/电费闭环；起步前或无基准能耗时回退 `max(0, used_kwh - recovered_kwh)`，保留 3 位小数） |
-| `recovery_rate_pct` | number | % | 省略 | 回收率（`used_kwh > 0.001` 时输出：`recovered_kwh / used_kwh * 100`，保留 1 位小数） |
+| `recovery_rate_pct` | number | % | 省略 | 回收率（分母取 `max(used_kwh, net_kwh + recovered_kwh)`：`recovered_kwh / gross_used_kwh * 100`，修正低频功率采样漏计正耗电导致的回收率虚高，保留 1 位小数） |
 | `avg_consumption_wh_km` | number | Wh/km | 省略 | 平均能耗（纯表显口径：`distance_km >= 1.0` 且有效掉电 `>= 0.2 km` 时按 `consumed_range * rated_consumption_wh_km / distance_km` 折算，涵括空调与热管理并与 `range_efficiency_pct` 严格对应；起步前 1 km 或无基准能耗时平滑回退功率积分，保留 1 位小数） |
 | `estimated_cost` | number | 元 | 省略 | 估算电费（`unit_price > 0` 时按 `net_kwh * unit_price` 计算，保留 2 位小数） |
 | `range_efficiency_pct` | number | % | 省略 | 续航达成率（行驶中 `distance_km >= 1.0 km`、已结束 `>= 0.2 km` 且表显掉电 `>= 0.2 km` 时按 `distance_km / consumed_range * 100` 计算；起步前 1 km 平滑回退 `rated_consumption_wh_km / avg_consumption_wh_km * 100`，保留 1 位小数） |
@@ -524,7 +524,7 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 
 - **功率梯形积分与防虚高回收**：行驶功率采用梯形积分（跨零点按线性比例拆分输出与回收），单段积分间隔上限收紧至 `10s`，并在车速归零（`<= 0.5 km/h`）时立即收敛截断残留负功率，避免等红灯期间延迟消息虚增动能回收；充电功率积分上限为 `30s`。
 - **行程起点锚点校准与防预热污染**：进入行驶状态后会在 `1.5s` 和 `4s` 异步对齐 Teslamate 数据库中的活跃 `drives` 与该行程首条真实驾驶点 `first_pos`（优先于可能滞留预热前状态的 `start_position_id`），且不会用偏高的预热前旧续航回滚覆盖发车后已收到的更低实时起点；中途挂入 `P` 档结束行程后重新切入 `D` 档会自动开启新行程。
-- **纯表显口径与起步平滑**：行驶满 `1.0 km`（或已结束 `>= 0.2 km`）且表显掉电 `>= 0.2 km` 时，`range_efficiency_pct`、`avg_consumption_wh_km`、`net_kwh` 与 `trip.estimated_cost` 统一按真实表显掉电折算，四个指标严格闭环；起步前 `1.0 km` 或缺少车型基准能耗时平滑回退梯形功率积分；`used_kwh` / `recovered_kwh` / `recovery_rate_pct` 保持梯形功率积分以区分驱动输出与动能回收。
+- **纯表显口径与起步平滑**：行驶满 `1.0 km`（或已结束 `>= 0.2 km`）且表显掉电 `>= 0.2 km` 时，`range_efficiency_pct`、`avg_consumption_wh_km`、`net_kwh` 与 `trip.estimated_cost` 统一按真实表显掉电折算，四个指标严格闭环；起步前 `1.0 km` 或缺少车型基准能耗时平滑回退梯形功率积分；`used_kwh` / `recovered_kwh` 保持梯形功率积分，`recovery_rate_pct` 分母采用 `max(used_kwh, net_kwh + recovered_kwh)` 以避免低频采样漏计正耗电导致回收率虚高。
 - **直流快充识别与剩余时间估算**：结合 `fast_charger_present`、`fast_charger_type`、`charger_phases` 及电压/电流特征识别快充；直流快充提供 `battery_power_kw` 与 `charge_efficiency_pct`，`est_time_to_full_min` 结合有效电池容量估算与分段降功率曲线积分计算。
 - **电价来源优先级**：行程电价优先使用 `TELEMETRY_UNIT_PRICE`（`> 0`），否则自动取最近一次有效充电平均单价；充电单价 `charge_unit_price` 按「当前地理围栏单价 → `TELEMETRY_UNIT_PRICE` → 最近同类型（快/慢充）有效单价 → 最近任意充电单价」顺序匹配，并在每次充电结束后自动刷新。
 - **趋势降采样**：原始采样每 `2s` 记录一次（内存上限 4096 点并自动压缩），对外导出最多 `72` 点；速度取区间均值，功率取绝对值峰值以完整保留急加速与强动能回收尖峰。
@@ -533,6 +533,9 @@ curl -i -H "Authorization: Bearer YOUR_TOKEN" \
 
 ## 版本说明
 
+- `v1.1.2` - 优化充电与行驶遥测精度并补全接口文档：
+  - **充电遥测增强**：充电中每秒主动推送更新时长；精确识别直流快充/超充（`is_fast_charger`、`fast_charger_type`）；新增电池净入功率 `battery_power_kw`、实时充电效率 `charge_efficiency_pct`、分段降功率曲线估算剩余时间 `est_time_to_full_min`、桩表用电 `energy_used_kwh` 及地理围栏/快慢充分类单价 `charge_unit_price`
+  - **行驶能耗与回收率口径升级**：行驶功率改为梯形积分（单段上限 `10s` 且车速归零截断负功率）；优化活跃行程锚点优先取首条真实驾驶点并阻止预热前旧值覆盖起点；行驶满 `1.0 km` 后按纯表显掉电统一闭环计算 `range_efficiency_pct`、`avg_consumption_wh_km`、`net_kwh` 与 `estimated_cost`（起步前平滑回退功率积分）；`recovery_rate_pct` 分母校准为 `max(used_kwh, net_kwh + recovered_kwh)`
 - `v1.1.1` - 支持**纯仪表盘模式**：留空 `API_TOKEN` 时自动静默关闭特特管家推送通知（不刷报错日志、跳过无用行程通知查库），同时保留充电结束电价与结算刷新
 - `v1.1.0` - 新增实时遥测 HTTP 快照与 WebSocket 推送服务（支持 Bearer Token 鉴权、实时能耗/回收/达成率/可达里程/趋势曲线、四轮胎压、充电实时与历史回显、发车前上次行程回显及活跃行程数据库首点锚点校准）
 - `v1.0.2` - 调整了通知中电量变化的格式（`+5.0%` → `+5%`）

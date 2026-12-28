@@ -635,3 +635,38 @@ func TestAggregatorPreheatAnchorProtection(t *testing.T) {
 		t.Fatalf("expected start_battery_level preserved at 37, got %v", snap.Trip.StartBatteryLevel)
 	}
 }
+
+func TestAggregatorRecoveryRateUsesGrossEnergyDenominator(t *testing.T) {
+	now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
+	rated := 134.5
+	provider := &stubAnchorProvider{efficiency: &rated}
+	agg := NewAggregator(1, 0.31, provider)
+	agg.nowFn = func() time.Time { return now }
+	agg.BootstrapFromDB()
+
+	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "72240.72")
+	agg.HandleMQTTMessage("teslamate/cars/1/ideal_battery_range_km", "150.75")
+	agg.HandleMQTTMessage("teslamate/cars/1/shift_state", "D")
+	agg.HandleMQTTMessage("teslamate/cars/1/state", "driving")
+	agg.HandleMQTTMessage("teslamate/cars/1/speed", "40")
+
+	// 模拟功率积分漏计部分正耗电：used_kwh=1.436, recovered_kwh=0.649（原分母回收率 45.2%），
+	// 但真实表显掉电 9.22 km -> net_kwh=1.240 kWh，校准后分母为 1.240+0.649=1.889 kWh -> 回收率 34.4%
+	agg.mu.Lock()
+	agg.trip.usedKWh = 1.436
+	agg.trip.recoveredKWh = 0.649
+	agg.trip.lastPowerKW = nil
+	agg.mu.Unlock()
+
+	now = now.Add(18 * time.Minute)
+	agg.HandleMQTTMessage("teslamate/cars/1/odometer", "72249.08") // +8.36 km
+	agg.HandleMQTTMessage("teslamate/cars/1/ideal_battery_range_km", "141.53")
+
+	snap := agg.Snapshot()
+	if snap.Trip.NetKWh != 1.24 {
+		t.Fatalf("expected net_kwh=1.24, got %v", snap.Trip.NetKWh)
+	}
+	if snap.Trip.RecoveryRatePct == nil || *snap.Trip.RecoveryRatePct != 34.4 {
+		t.Fatalf("expected calibrated recovery_rate_pct=34.4, got %v", snap.Trip.RecoveryRatePct)
+	}
+}
